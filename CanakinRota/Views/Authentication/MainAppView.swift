@@ -290,6 +290,68 @@ struct MainAppView: View {
         .padding()
     }
     
+    private static let firebaseSeedCompletedKeyPrefix = "firebaseInitialSeedCompleted."
+
+    private func firebaseSeedCompletedKey(for companyId: String) -> String {
+        Self.firebaseSeedCompletedKeyPrefix + companyId
+    }
+
+    private func markFirebaseSeedCompleted(companyId: String) {
+        guard !companyId.isEmpty else { return }
+        UserDefaults.standard.set(true, forKey: firebaseSeedCompletedKey(for: companyId))
+        UserDefaults.standard.set(false, forKey: "databaseWasReset")
+        UserDefaults.standard.synchronize()
+    }
+
+    /// True when local Rota essentials for this company look usable.
+    private func localCoreDataIsPresent(companyId: String) -> Bool {
+        guard !companyId.isEmpty else { return false }
+        let roles = ((try? modelContext.fetch(FetchDescriptor<Role>())) ?? []).scopedToCompany(companyId)
+        let schedules = ((try? modelContext.fetch(FetchDescriptor<DayRoleSchedule>())) ?? [])
+            .filter { $0.companyId == nil || $0.companyId == companyId }
+        return !roles.isEmpty && !schedules.isEmpty
+    }
+
+    /// Lightweight server probe — any core company collection means Firebase has data to inject.
+    private func firebaseHasCoreData(companyId: String) async -> Bool {
+        guard !companyId.isEmpty else { return false }
+        let db = Firestore.firestore()
+        let collections = ["roles", "dayRoleSchedules", "individualShiftSlots"]
+        for name in collections {
+            if let snapshot = try? await db.collection(name)
+                .whereField("companyId", isEqualTo: companyId)
+                .limit(to: 1)
+                .getDocuments(source: .server),
+               !snapshot.documents.isEmpty {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func shouldPerformFullFirebaseSeed(companyId: String) async -> (needed: Bool, reason: String) {
+        if UserDefaults.standard.bool(forKey: "databaseWasReset") {
+            return (true, "database was reset")
+        }
+        guard !companyId.isEmpty else {
+            return (true, "no company id — forcing seed")
+        }
+
+        let seedKey = firebaseSeedCompletedKey(for: companyId)
+        let seedCompleted = UserDefaults.standard.bool(forKey: seedKey)
+        let localOK = localCoreDataIsPresent(companyId: companyId)
+
+        if localOK {
+            if !seedCompleted {
+                UserDefaults.standard.set(true, forKey: seedKey)
+            }
+            return (false, "local core data present")
+        }
+
+        // Local store empty — always re-inject (avoid blank app after logout wipe).
+        return (true, seedCompleted ? "local empty — forcing Firebase reload" : "first launch / seed incomplete")
+    }
+
     private func loadAuthenticatedUser() {
         Task {
             guard let firebaseUser = Auth.auth().currentUser else {
@@ -320,24 +382,10 @@ struct MainAppView: View {
                     let userDoc = userQuerySnapshot.documents.first!
                     let userData = userDoc.data()
                     
-                    // Check if this user has auto-sign-on enabled (for testing/development)
+                    // Keep Firebase sessions across sleep / idle relaunches. Forced logout when
+                    // allowAutoSignOn was false made every wake hit a heavy login; manual Sign Out still clears the session.
                     let allowAutoSignOn = userData["allowAutoSignOn"] as? Bool ?? false
-                    
-                    if !allowAutoSignOn {
-                        // User does not have auto-sign-on enabled - sign them out and show login screen
-                        // Do this asynchronously to avoid blocking launch
-                        print("🔒 MAINAPP: User does not have allowAutoSignOn - signing out (requires manual login)")
-                        Task { @MainActor in
-                            // Small delay to allow UI to render first
-                            try? await Task.sleep(nanoseconds: 100_000_000) // 0.1 seconds
-                            try? Auth.auth().signOut()
-                        }
-                        return
-                    }
-                    
-                    print("✅ MAINAPP: User has allowAutoSignOn enabled - proceeding with auto-login")
-                    
-                    // User has allowAutoSignOn enabled - proceed with auto-login
+                    print("🔐 MAINAPP: Restoring Firebase session (allowAutoSignOn=\(allowAutoSignOn), forced logout suspended)")
                     
                     // Create User object from Firebase data
                     let user = CanakinStaffShared.User(
@@ -358,7 +406,7 @@ struct MainAppView: View {
                         taxId: userData["taxId"] as? String,
                         employmentStartDate: (userData["employmentStartDate"] as? Timestamp)?.dateValue(),
                         inactiveDate: (userData["inactiveDate"] as? Timestamp)?.dateValue(),
-                        allowAutoSignOn: userData["allowAutoSignOn"] as? Bool ?? false
+                        allowAutoSignOn: allowAutoSignOn
                     )
                     
                     // Set the Swift UUID from Firebase data
@@ -384,6 +432,11 @@ struct MainAppView: View {
                     roleStore.setModelContext(modelContext)
                     roleStore.setCompanyContext(companyContext)
                     
+                    // Keep login-form prefill in sync with the session we just restored.
+                    if let sessionEmail = firebaseUser.email {
+                        SavedSignInCredentials.rememberEmailFromActiveSession(sessionEmail)
+                    }
+
                     // Sign in user immediately to show UI
                     await MainActor.run {
                         authorityManager.signIn(user: user, modelContext: modelContext)
@@ -392,6 +445,18 @@ struct MainAppView: View {
                     
                     print("✅ MAINAPP: User authenticated, showing UI immediately")
                     
+                    // Cross-company session: wipe local store before syncing the new company.
+                    let switchedCompany = await MainActor.run { () -> Bool in
+                        guard let cid = user.companyId, !cid.isEmpty else { return false }
+                        return authorityManager.resetLocalStoreForCompanySwitch(
+                            to: cid,
+                            modelContext: modelContext
+                        )
+                    }
+                    if switchedCompany {
+                        print("⚠️ MAINAPP: Company switch on session restore — local store cleared")
+                    }
+
                     // CRITICAL: Load companies and users FIRST, then set company context BEFORE loading other data
                     print("📥 MAINAPP: Loading companies and users first...")
                     await FirestoreManager.shared.syncCompanies(modelContext: modelContext)
@@ -412,37 +477,39 @@ struct MainAppView: View {
                         }
                     }
                     
-                    // Check if database was reset and needs a full sync
-                    let databaseWasReset = UserDefaults.standard.bool(forKey: "databaseWasReset")
-                    if databaseWasReset {
-                        print("⚠️ MAINAPP: Database was reset - performing full data sync from Firebase")
-                    }
+                    // Companies/users are already synced above — that must not count as a seeded store.
+                    // Company switch / first launch / empty essentials / DB reset → full Firebase inject.
+                    let companyIdForSeed = companyContext.currentCompany?.id ?? user.companyId ?? ""
+                    let seedDecision = await shouldPerformFullFirebaseSeed(companyId: companyIdForSeed)
+                    let needsFullSync = switchedCompany || seedDecision.needed
                     
-                    // Perform initial data sync (now that company context is set)
-                    // This allows the app to render immediately while data loads progressively
                     Task {
-                        print("📥 MAINAPP: Starting initial data sync from Firebase (company context set)...")
-                        // Skip companies and users since we already loaded them
-                        await FirestoreManager.shared.loadAllDataForCompany(modelContext: modelContext, skipCompanies: true, skipUsers: true)
-                        print("✅ MAINAPP: Initial data sync complete")
-                        
-                        // Clear the database reset flag after successful sync
-                        if databaseWasReset {
-                            UserDefaults.standard.set(false, forKey: "databaseWasReset")
-                            UserDefaults.standard.synchronize()
-                            print("✅ MAINAPP: Database reset flag cleared after successful sync")
+                        if needsFullSync {
+                            let reason = switchedCompany ? "company switch" : seedDecision.reason
+                            print("📥 MAINAPP: Full Firebase seed (\(reason))")
+                            await FirestoreManager.shared.loadAllDataForCompany(modelContext: modelContext, skipCompanies: true, skipUsers: true)
+                            print("✅ MAINAPP: Initial data sync complete")
+                            markFirebaseSeedCompleted(companyId: companyIdForSeed)
+                            print("🔥 MAINAPP: Waiting 2 seconds before starting real-time listeners...")
+                            try? await Task.sleep(nanoseconds: 2_000_000_000) // 2 seconds
+                        } else {
+                            print("🔥 MAINAPP: Light session resume — \(seedDecision.reason)")
+                            // Same pattern as CanakinCafe: warm resume skips full seed, so pull
+                            // authority before listeners or InitialSync-gated listeners stay muted
+                            // and non-admins start with an empty permission set.
+                            await FirestoreManager.shared.syncAuthorityLevelPermissions(modelContext: modelContext)
                         }
-                        
-                        // NOW start real-time listeners AFTER initial sync completes
-                        // Add a small delay to let initial sync settle and prevent duplicate processing
-                        print("🔥 MAINAPP: Waiting 2 seconds before starting real-time listeners...")
-                        try? await Task.sleep(nanoseconds: 2_000_000_000) // 2 seconds
                         
                         print("🔥 MAINAPP: Starting real-time listeners after initial sync...")
                         await MainActor.run {
                             firebaseManager.startRealTimeSync()
                         }
                         print("✅ MAINAPP: Real-time listeners started")
+
+                        // Pull shifts after UI is up (Cafe pulls customers the same way).
+                        if !needsFullSync {
+                            await FirestoreManager.shared.syncShifts(modelContext: modelContext)
+                        }
                     }
                 }
             } catch {
