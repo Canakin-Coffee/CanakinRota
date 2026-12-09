@@ -7,20 +7,30 @@ struct RotaMacShellView: View {
     @Environment(\.modelContext) private var modelContext
     @EnvironmentObject private var authorityManager: AuthorityManager
     @EnvironmentObject private var firebaseManager: FirebaseManager
+    @EnvironmentObject private var companyContext: CompanyContext
     @Query(sort: [SortDescriptor(\CanakinStaffShared.User.name)]) private var users: [CanakinStaffShared.User]
 
     var body: some View {
         NavigationStack {
             Group {
                 if authorityManager.isAuthenticated, let user = authorityManager.currentUser {
-                    RotaMenuView()
-                        .id(user.id)
+                    if companyContext.isModuleEntitled(.rota) {
+                        RotaMenuView()
+                            .id(user.id)
+                    } else {
+                        ContentUnavailableView(
+                            "Rota not enabled",
+                            systemImage: "calendar.badge.exclamationmark",
+                            description: Text("This company is not entitled to the Rota module.")
+                        )
+                    }
                 } else {
                     SignInView()
                         .navigationBarHidden(true)
                 }
             }
         }
+        .tint(.blue)
         .frame(minWidth: 900, minHeight: 600)
         .task {
             await endPersistedSessionOnLaunch()

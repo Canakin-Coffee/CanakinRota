@@ -49,9 +49,24 @@ struct SettingsTabView: View {
                 Button("Change Password") {
                     showingPasswordChange = true
                 }
+                if let currentUser = authorityManager.currentUser {
+                    NavigationLink {
+                        WagePinSettingsView(user: currentUser)
+                    } label: {
+                        HStack {
+                            Text(currentUser.hasWagePin ? "Change Wage PIN" : "Set Wage PIN")
+                            Spacer()
+                            Text(currentUser.hasWagePin ? "Set" : "Not set")
+                                .foregroundStyle(.secondary)
+                                .font(.subheadline)
+                        }
+                    }
+                }
                 Button("Sign Out", role: .destructive) {
                     showingLogoutAlert = true
                 }
+            } footer: {
+                Text("Your wage PIN unlocks pay totals on shared clock-in devices. On your own device, wages stay visible without it.")
             }
         }
         .navigationTitle("Settings")

@@ -108,6 +108,10 @@ struct CanakinRotaApp: App {
             do {
                 let container = try ModelContainer(for: schema, configurations: [configuration])
                 UserDefaults.standard.set(true, forKey: "databaseWasReset")
+                for key in UserDefaults.standard.dictionaryRepresentation().keys
+                where key.hasPrefix("firebaseInitialSeedCompleted.") {
+                    UserDefaults.standard.removeObject(forKey: key)
+                }
                 print("DATABASE: Successfully recreated database after reset")
                 return container
             } catch {
@@ -119,6 +123,7 @@ struct CanakinRotaApp: App {
     var body: some Scene {
         WindowGroup {
             RootRotaView()
+                .tint(.blue)
                 .environment(\.modelContext, container.mainContext)
                 .environmentObject(alertManager)
                 .environmentObject(authorityManager)
