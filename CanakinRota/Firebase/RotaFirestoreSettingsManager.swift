@@ -47,7 +47,7 @@ class RotaFirestoreSettingsManager {
             .whereField("companyId", isEqualTo: companyId)
             .getDocuments()
 
-        var documents = filteredSnapshot.documents
+        let documents = filteredSnapshot.documents
 
         if documents.isEmpty {
             let legacyDoc = try await db.collection("employmentSettings").document("default").getDocument()

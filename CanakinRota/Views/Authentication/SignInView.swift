@@ -205,6 +205,16 @@ struct SignInView: View {
     }
 
     private func loadSavedCredentials() {
+        // Live Firebase session wins over a stale Keychain/UserDefaults prefill.
+        if let sessionEmail = Auth.auth().currentUser?.email?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+           !sessionEmail.isEmpty {
+            email = sessionEmail
+            SavedSignInCredentials.rememberEmailFromActiveSession(sessionEmail)
+            password = keychainManager.getPassword(for: sessionEmail) ?? ""
+            return
+        }
         guard let savedEmail = UserDefaults.standard.string(forKey: "lastSignedInEmail"),
               !savedEmail.isEmpty else {
             return
@@ -216,20 +226,41 @@ struct SignInView: View {
     }
 
     private func saveSavedCredentials(email: String, password: String) {
-        let normalizedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        UserDefaults.standard.set(normalizedEmail, forKey: "lastSignedInEmail")
-        _ = keychainManager.savePassword(password, for: normalizedEmail)
+        // Pre-fill only — do not enable auto sign-on unless the user flag is on.
+        _ = SavedSignInCredentials.save(email: email, password: password)
     }
 
     private func attemptAutoSignInIfNeeded() async {
         guard !didAttemptAutoSignIn else { return }
         guard Auth.auth().currentUser == nil else { return }
+        // Only when Auto Sign-On (Testing) was explicitly enabled for this device.
+        guard SavedSignInCredentials.shouldPreserveOnSignOut else { return }
+        applySavedCredentialsToFieldsIfNeeded()
         guard isFormValid, !isLoading else { return }
 
         didAttemptAutoSignIn = true
+        print("🔐 Attempting credential auto sign-in (preserve flag set)")
         let cleanEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanPassword = password.trimmingCharacters(in: .whitespacesAndNewlines)
         await performLogin(email: cleanEmail, password: cleanPassword)
+    }
+
+    private func applySavedCredentialsToFieldsIfNeeded() {
+        if let sessionEmail = Auth.auth().currentUser?.email?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+           !sessionEmail.isEmpty {
+            email = sessionEmail
+            SavedSignInCredentials.rememberEmailFromActiveSession(sessionEmail)
+            if password.isEmpty {
+                password = keychainManager.getPassword(for: sessionEmail) ?? ""
+            }
+            return
+        }
+        if let saved = SavedSignInCredentials.load() {
+            if email.isEmpty { email = saved.email }
+            if password.isEmpty { password = saved.password }
+        }
     }
     
     /// Simplified sign-in function
@@ -320,14 +351,26 @@ struct SignInView: View {
             
             print("✅ User found in Firestore: \(userEmail), Company: \(userCompanyId), Active: \(isActive)")
             
-            // Step 3: Prepare company context (critical - must be done before syncing other data)
+            // Step 3: Different company on this device → wipe unrelated local data first
+            let switchedCompany = await MainActor.run { () -> Bool in
+                if authorityManager.isSwitchingCompany(to: userCompanyId) {
+                    downloadProgress = "Switching company — clearing local data..."
+                    return authorityManager.resetLocalStoreForCompanySwitch(
+                        to: userCompanyId,
+                        modelContext: modelContext
+                    )
+                }
+                return false
+            }
+
+            // Step 4: Prepare company context (critical - must be done before syncing other data)
             await MainActor.run {
                 downloadProgress = "Loading company data..."
                 companyContext.prepareCurrentCompany(withId: userCompanyId, context: modelContext)
             }
             await firestoreManager.syncCompanies(modelContext: modelContext)
             
-            // Step 4: Set company context
+            // Step 5: Set company context
             await MainActor.run {
                 downloadProgress = "Setting up company context..."
                 let companyDescriptor = FetchDescriptor<Company>()
@@ -337,13 +380,13 @@ struct SignInView: View {
                 }
             }
             
-            // Step 5: Sync users
+            // Step 6: Sync users
             await MainActor.run {
                 downloadProgress = "Loading user data..."
             }
             await firestoreManager.syncUsers(modelContext: modelContext)
             
-            // Step 6: Find current user in SwiftData
+            // Step 7: Find current user in SwiftData
             await MainActor.run {
                 downloadProgress = "Validating user..."
             }
@@ -359,13 +402,16 @@ struct SignInView: View {
                 throw NSError(domain: "SignInError", code: 2, userInfo: [NSLocalizedDescriptionKey: "No account found for this email. Please create a new company account."])
             }
             
-            // Ensure Firebase UID is set
+            // Ensure Firebase UID / auto sign-on flag are set
+            if let firestoreAutoSignOn = userData["allowAutoSignOn"] as? Bool {
+                currentUser.allowAutoSignOn = firestoreAutoSignOn
+            }
             if currentUser.firebaseUID != firebaseUser.uid {
                 currentUser.firebaseUID = firebaseUser.uid
-                try? modelContext.save()
             }
+            try? modelContext.save()
             
-            // Step 7: Set up Firebase/model context (defer isAuthenticated until essentials sync completes)
+            // Step 8: Set up Firebase/model context (defer isAuthenticated until essentials sync completes)
             await MainActor.run {
                 downloadProgress = "Setting up..."
                 authorityManager.currentUser = currentUser
@@ -376,11 +422,17 @@ struct SignInView: View {
                 roleStore.setCompanyContext(companyContext)
             }
             
-            // Step 8: Load essentials only — shifts continue in background after sign-in
+            // Step 9: Load essentials (always after company switch; otherwise normal seed path)
             await MainActor.run {
-                downloadProgress = "Downloading rota data..."
+                downloadProgress = switchedCompany
+                    ? "Downloading company data from Firebase..."
+                    : "Downloading rota data..."
             }
             await firestoreManager.loadRotaEssentialsForCompany(modelContext: modelContext)
+            if let companyId = companyContext.currentCompany?.id ?? currentUser.companyId, !companyId.isEmpty {
+                UserDefaults.standard.set(true, forKey: "firebaseInitialSeedCompleted.\(companyId)")
+                UserDefaults.standard.set(false, forKey: "databaseWasReset")
+            }
             
             // Step 9: Start real-time sync
             await MainActor.run {
@@ -401,8 +453,13 @@ struct SignInView: View {
                 print("SYNC: Background shift download complete")
             }
             
-            // Step 12: Remember credentials for next sign-in
+            // Step 12: Remember credentials for pre-fill; auto-login only when user flag is on
             saveSavedCredentials(email: email, password: password)
+            if currentUser.allowAutoSignOn {
+                SavedSignInCredentials.enableForAutoSignOn(email: email)
+            } else if SavedSignInCredentials.shouldPreserveOnSignOut {
+                UserDefaults.standard.set(false, forKey: SavedSignInCredentials.preserveKey)
+            }
             
             // Complete
             await MainActor.run {

@@ -119,6 +119,10 @@ class FirestoreManager: ObservableObject {
                     if existingCompany.address != company.address { existingCompany.address = company.address; companyChanged = true }
                     if existingCompany.regNumber != company.regNumber { existingCompany.regNumber = company.regNumber; companyChanged = true }
                     if existingCompany.vatNumber != company.vatNumber { existingCompany.vatNumber = company.vatNumber; companyChanged = true }
+                    if existingCompany.entitledModulesData != company.entitledModulesData {
+                        existingCompany.entitledModulesData = company.entitledModulesData
+                        companyChanged = true
+                    }
                     if existingCompany.dateCreated != company.dateCreated { existingCompany.dateCreated = company.dateCreated; companyChanged = true }
                     if existingCompany.dateUpdated != company.dateUpdated { existingCompany.dateUpdated = company.dateUpdated; companyChanged = true }
                     
@@ -406,7 +410,7 @@ extension FirestoreManager {
     func saveCompanyToFirestore(_ company: Company) async throws {
         guard auth.currentUser != nil else { throw FirestoreError.notAuthenticated }
 
-        let companyData: [String: Any] = [
+        var companyData: [String: Any] = [
             "id": company.id,
             "name": company.name,
             "symbol": company.symbol,
@@ -417,6 +421,9 @@ extension FirestoreManager {
             "dateCreated": Timestamp(date: company.dateCreated),
             "dateUpdated": Timestamp(date: company.dateUpdated)
         ]
+        if company.hasConfiguredEntitlements {
+            companyData["entitledModules"] = company.entitledModules.map(\.rawValue).sorted()
+        }
 
         try await db.collection("companies").document(company.id).setData(companyData, merge: true)
         AppLog.sync.info("Company saved to Firestore: \(company.name)")
@@ -429,7 +436,15 @@ extension FirestoreManager {
     }
 
     private func createCompanyFromFirestoreData(_ data: [String: Any]) -> Company {
-        Company(
+        let entitledModulesData: String
+        if let modules = data["entitledModules"] as? [String] {
+            entitledModulesData = CompanyEntitlements.store(
+                CompanyEntitlements.normalized(Set(modules.compactMap(AppModule.init(rawValue:))))
+            )
+        } else {
+            entitledModulesData = ""
+        }
+        return Company(
             id: data["id"] as? String ?? UUID().uuidString,
             name: data["name"] as? String ?? "Unknown Company",
             symbol: data["symbol"] as? String ?? data["code"] as? String ?? "",
@@ -437,6 +452,7 @@ extension FirestoreManager {
             address: data["address"] as? String ?? "",
             regNumber: data["regNumber"] as? String ?? "",
             vatNumber: data["vatNumber"] as? String ?? "",
+            entitledModulesData: entitledModulesData,
             dateCreated: (data["dateCreated"] as? Timestamp)?.dateValue() ?? (data["createdDate"] as? Timestamp)?.dateValue() ?? Date(),
             dateUpdated: (data["dateUpdated"] as? Timestamp)?.dateValue() ?? (data["updatedDate"] as? Timestamp)?.dateValue() ?? Date()
         )
